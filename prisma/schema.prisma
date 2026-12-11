@@ -1,0 +1,159 @@
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+generator client {
+  provider      = "prisma-client-js"
+  binaryTargets = ["native", "linux-musl-openssl-3.0.x"]
+}
+
+enum CoinType {
+  COPPER
+  SILVER
+  GOLD
+  PLATINUM
+}
+
+enum CreditStatus {
+  PENDING
+  CONDITION_SET
+  CONDITION_ACCEPTED
+  AWAITING_PROOF
+  DISBURSEMENT_SCHEDULED
+  APPROVED
+  REJECTED
+  REPAID
+}
+
+enum CreditApprovalMode {
+  UNCONDITIONAL
+  CONDITIONAL
+}
+
+enum CreditChoice {
+  INTEREST
+  ACTIVITY
+  DECLINED
+}
+
+enum TransactionType {
+  DAILY_POINTS_CONVERSION
+  COIN_EXCHANGE
+  CREDIT_DISBURSED
+  CREDIT_REPAYMENT
+  ADMIN_ADJUSTMENT
+}
+
+model BankAccount {
+  userId               String            @id
+  username             String            @unique
+  displayName          String
+  copper               Float             @default(0)
+  silver               Float             @default(0)
+  gold                 Float             @default(0)
+  platinum             Float             @default(0)
+  debtCopper           Float             @default(0)
+  debtSilver           Float             @default(0)
+  debtGold             Float             @default(0)
+  debtPlatinum         Float             @default(0)
+  totalConvertedPoints Int               @default(0)
+  lastConvertedAt      DateTime?
+  createdAt            DateTime          @default(now())
+  updatedAt            DateTime          @updatedAt
+  transactions         BankTransaction[]
+  creditRequests       CreditRequest[]
+
+  @@map("bank_accounts")
+}
+
+model DailyMetalRate {
+  id                 String   @id @default(uuid())
+  rateDate           String   @unique
+  copperUsdPerGram   Float
+  silverUsdPerGram   Float
+  goldUsdPerGram     Float
+  platinumUsdPerGram Float
+  copperPerPoint     Float    @default(1)
+  source             String
+  marketPayload      Json     @default("{}")
+  lockedUntil        DateTime
+  fetchedAt          DateTime @default(now())
+
+  @@index([rateDate])
+  @@map("daily_metal_rates")
+}
+
+model BankTransaction {
+  id              String          @id @default(uuid())
+  userId          String
+  account         BankAccount     @relation(fields: [userId], references: [userId], onDelete: Cascade)
+  type            TransactionType
+  fromCoin        String?
+  toCoin          String?
+  fromAmount      Float
+  toAmount        Float
+  rateSnapshot    Json            @default("{}")
+  pointsConverted Int             @default(0)
+  note            String?
+  createdById     String?
+  createdAt       DateTime        @default(now())
+
+  @@index([userId, createdAt])
+  @@index([type, createdAt])
+  @@map("bank_transactions")
+}
+
+model CreditRequest {
+  id                       String              @id @default(uuid())
+  userId                   String
+  account                  BankAccount         @relation(fields: [userId], references: [userId], onDelete: Cascade)
+  username                 String
+  displayName              String
+  coin                     CoinType
+  amount                   Float
+  reason                   String
+  status                   CreditStatus        @default(PENDING)
+  approvalMode             CreditApprovalMode?
+  offerInterestEnabled     Boolean             @default(false)
+  interestRatePercent      Float?
+  autoDisburseDelayMinutes Int?
+  autoDisburseAt           DateTime?
+  repaymentDueDate         DateTime?
+  offerActivityEnabled     Boolean             @default(false)
+  conditionText            String?
+  conditionDueDate         DateTime?
+  conditionChallengeSlug   String?
+  userChoice               CreditChoice?
+  userResponseNote         String?
+  conditionAcceptedAt      DateTime?
+  proofText                String?
+  proofSubmittedAt         DateTime?
+  totalDueAmount           Float               @default(0)
+  disbursedAt              DateTime?
+  adminNote                String?
+  reviewedById             String?
+  reviewedAt               DateTime?
+  repaidAmount             Float               @default(0)
+  repaidAt                 DateTime?
+  createdAt                DateTime            @default(now())
+  updatedAt                DateTime            @updatedAt
+
+  @@index([userId, status, createdAt])
+  @@index([status, createdAt])
+  @@index([status, autoDisburseAt])
+  @@map("credit_requests")
+}
+
+model DailySettlementLog {
+  id                   String   @id @default(uuid())
+  settlementDate       String   @unique
+  usersProcessed       Int      @default(0)
+  totalPointsConverted Int      @default(0)
+  totalCopperIssued    Float    @default(0)
+  status               String
+  details              Json     @default("{}")
+  executedAt           DateTime @default(now())
+
+  @@map("daily_settlement_logs")
+}

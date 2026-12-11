@@ -1,0 +1,35 @@
+services:
+  bank-db:
+    image: postgres:16-alpine
+    container_name: ctf_bank_db
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${BANK_DB_USER:-ctf_bank}
+      POSTGRES_PASSWORD: ${BANK_DB_PASSWORD:-ctf_bank_secret_2026}
+      POSTGRES_DB: ${BANK_DB_NAME:-ctf_bank_db}
+      TZ: Europe/Tirane
+    volumes:
+      - bank_pg_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${BANK_DB_USER:-ctf_bank} -d ${BANK_DB_NAME:-ctf_bank_db}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  bank-service:
+    build: .
+    container_name: ctf_bank_service
+    restart: unless-stopped
+    depends_on:
+      bank-db:
+        condition: service_healthy
+    ports:
+      - "5060:5060"
+    env_file: .env
+    environment:
+      TZ: Europe/Tirane
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+
+volumes:
+  bank_pg_data:
