@@ -5,6 +5,7 @@
   "main": "dist/index.js",
   "scripts": {
     "build": "prisma generate && tsc",
+    "test": "prisma generate && tsc -p tsconfig.test.json && node --test dist-test/tests/*.test.js",
     "start": "node dist/index.js",
     "dev": "ts-node-dev --respawn --transpile-only src/index.ts",
     "prisma:generate": "prisma generate",
@@ -16,7 +17,8 @@
     "dotenv": "^16.4.5",
     "express": "^4.19.2",
     "jsonwebtoken": "^9.0.2",
-    "node-cron": "^3.0.3"
+    "node-cron": "^3.0.3",
+    "prisma": "^5.14.0"
   },
   "devDependencies": {
     "@types/cors": "^2.8.17",
@@ -24,7 +26,6 @@
     "@types/jsonwebtoken": "^9.0.6",
     "@types/node": "^20.12.12",
     "@types/node-cron": "^3.0.11",
-    "prisma": "^5.14.0",
     "ts-node-dev": "^2.0.0",
     "typescript": "^5.4.5"
   }

@@ -102,14 +102,40 @@ async function fetchCoreInternal<T>(
   }
 }
 
+const BANK_USERS_CACHE_TTL_MS = 10_000;
+const BANK_STATUS_CACHE_TTL_MS = 3_000;
+let cachedBankUsersSnapshot: { data: CoreUserPointsSnapshot[]; expiresAt: number } | null = null;
+let inFlightBankUsersSnapshot: Promise<CoreUserPointsSnapshot[]> | null = null;
+let cachedBankSystemStatus: {
+  data: { maintenanceEnabled: boolean; maintenanceMessage: string | null };
+  expiresAt: number;
+} | null = null;
+
 export const coreBackendClient = {
-  async getUsersSnapshot(timeoutMs = 5000): Promise<CoreUserPointsSnapshot[]> {
-    const res = await fetchCoreInternal<{ users: CoreUserPointsSnapshot[] }>(
+  async getUsersSnapshot(timeoutMs = 5000, useCache = false): Promise<CoreUserPointsSnapshot[]> {
+    const now = Date.now();
+    if (useCache && cachedBankUsersSnapshot && now < cachedBankUsersSnapshot.expiresAt) {
+      return cachedBankUsersSnapshot.data;
+    }
+    if (useCache && inFlightBankUsersSnapshot) {
+      return inFlightBankUsersSnapshot;
+    }
+    const req = fetchCoreInternal<{ users: CoreUserPointsSnapshot[] }>(
       '/api/internal/bank/users',
       {},
       timeoutMs
-    );
-    return Array.isArray(res.users) ? res.users : [];
+    ).then((res) => {
+      const list = Array.isArray(res.users) ? res.users : [];
+      cachedBankUsersSnapshot = { data: list, expiresAt: Date.now() + BANK_USERS_CACHE_TTL_MS };
+      return list;
+    });
+    if (useCache) {
+      inFlightBankUsersSnapshot = req.finally(() => {
+        inFlightBankUsersSnapshot = null;
+      });
+      return inFlightBankUsersSnapshot;
+    }
+    return req;
   },
 
   async settleDailyPoints(
@@ -139,6 +165,11 @@ export const coreBackendClient = {
     maintenanceEnabled: boolean;
     maintenanceMessage: string | null;
   }> {
+    const now = Date.now();
+    if (cachedBankSystemStatus && now < cachedBankSystemStatus.expiresAt) {
+      return cachedBankSystemStatus.data;
+    }
+
     try {
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), timeoutMs);
@@ -154,10 +185,12 @@ export const coreBackendClient = {
           maintenanceEnabled?: boolean;
           maintenanceMessage?: string | null;
         };
-        return {
+        const result = {
           maintenanceEnabled: Boolean(data?.maintenanceEnabled),
           maintenanceMessage: data?.maintenanceMessage ?? null,
         };
+        cachedBankSystemStatus = { data: result, expiresAt: Date.now() + BANK_STATUS_CACHE_TTL_MS };
+        return result;
       } finally {
         clearTimeout(timer);
       }
