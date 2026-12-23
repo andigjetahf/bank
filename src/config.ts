@@ -14,6 +14,7 @@ export const config = {
   port: parseInt(getEnv('PORT', '5060'), 10),
   nodeEnv: getEnv('NODE_ENV', 'production'),
   databaseUrl: getEnv('DATABASE_URL'),
+  redisUrl: process.env.REDIS_URL?.trim() || '',
   jwtSharedSecret: getEnv('JWT_SHARED_SECRET'),
   coreBackendUrl: getEnv('CORE_BACKEND_URL', 'http://192.168.200.13:5000').replace(/\/+$/, ''),
   bankInternalSecret: getEnv('BANK_INTERNAL_SECRET', ''),

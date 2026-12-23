@@ -102,21 +102,61 @@ async function fetchCoreInternal<T>(
   }
 }
 
+const BANK_USERS_CACHE_TTL_MS = 10_000;
+const BANK_STATUS_CACHE_TTL_MS = 3_000;
+let cachedBankUsersSnapshot: { data: CoreUserPointsSnapshot[]; expiresAt: number } | null = null;
+let inFlightBankUsersSnapshot: Promise<CoreUserPointsSnapshot[]> | null = null;
+let cachedBankSystemStatus: {
+  data: { maintenanceEnabled: boolean; maintenanceMessage: string | null };
+  expiresAt: number;
+} | null = null;
+let lastKnownBankSystemStatus: {
+  maintenanceEnabled: boolean;
+  maintenanceMessage: string | null;
+} | null = null;
+
 export const coreBackendClient = {
-  async getUsersSnapshot(timeoutMs = 5000): Promise<CoreUserPointsSnapshot[]> {
-    const res = await fetchCoreInternal<{ users: CoreUserPointsSnapshot[] }>(
+  async getUsersSnapshot(timeoutMs = 5000, useCache = false): Promise<CoreUserPointsSnapshot[]> {
+    const now = Date.now();
+    if (useCache && cachedBankUsersSnapshot && now < cachedBankUsersSnapshot.expiresAt) {
+      return cachedBankUsersSnapshot.data;
+    }
+    if (useCache && inFlightBankUsersSnapshot) {
+      return inFlightBankUsersSnapshot;
+    }
+    const req = fetchCoreInternal<{ users: CoreUserPointsSnapshot[] }>(
       '/api/internal/bank/users',
       {},
       timeoutMs
-    );
-    return Array.isArray(res.users) ? res.users : [];
+    ).then((res) => {
+      const list = Array.isArray(res.users) ? res.users : [];
+      cachedBankUsersSnapshot = { data: list, expiresAt: Date.now() + BANK_USERS_CACHE_TTL_MS };
+      return list;
+    });
+    if (useCache) {
+      inFlightBankUsersSnapshot = req.finally(() => {
+        inFlightBankUsersSnapshot = null;
+      });
+      return inFlightBankUsersSnapshot;
+    }
+    return req;
   },
 
   async settleDailyPoints(
     settlementDate: string,
     copperPerPoint: number
-  ): Promise<{ settled: CoreSettlementEntry[]; totalPointsConverted: number }> {
-    return fetchCoreInternal<{ settled: CoreSettlementEntry[]; totalPointsConverted: number }>(
+  ): Promise<{
+    settlementDate: string;
+    settled: CoreSettlementEntry[];
+    allForDate?: CoreSettlementEntry[];
+    totalPointsConverted: number;
+  }> {
+    return fetchCoreInternal<{
+      settlementDate: string;
+      settled: CoreSettlementEntry[];
+      allForDate?: CoreSettlementEntry[];
+      totalPointsConverted: number;
+    }>(
       '/api/internal/bank/settle',
       {
         method: 'POST',
@@ -139,6 +179,11 @@ export const coreBackendClient = {
     maintenanceEnabled: boolean;
     maintenanceMessage: string | null;
   }> {
+    const now = Date.now();
+    if (cachedBankSystemStatus && now < cachedBankSystemStatus.expiresAt) {
+      return cachedBankSystemStatus.data;
+    }
+
     try {
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), timeoutMs);
@@ -148,21 +193,30 @@ export const coreBackendClient = {
           signal: controller.signal,
         });
         if (!res.ok) {
-          return { maintenanceEnabled: false, maintenanceMessage: null };
+          return lastKnownBankSystemStatus ?? {
+            maintenanceEnabled: true,
+            maintenanceMessage: 'Platforma po verifikon gjendjen e mirëmbajtjes. Provoni përsëri pas pak.',
+          };
         }
         const data = (await res.json()) as {
           maintenanceEnabled?: boolean;
           maintenanceMessage?: string | null;
         };
-        return {
+        const result = {
           maintenanceEnabled: Boolean(data?.maintenanceEnabled),
           maintenanceMessage: data?.maintenanceMessage ?? null,
         };
+        cachedBankSystemStatus = { data: result, expiresAt: Date.now() + BANK_STATUS_CACHE_TTL_MS };
+        lastKnownBankSystemStatus = result;
+        return result;
       } finally {
         clearTimeout(timer);
       }
     } catch {
-      return { maintenanceEnabled: false, maintenanceMessage: null };
+      return lastKnownBankSystemStatus ?? {
+        maintenanceEnabled: true,
+        maintenanceMessage: 'Platforma po verifikon gjendjen e mirëmbajtjes. Provoni përsëri pas pak.',
+      };
     }
   },
 };

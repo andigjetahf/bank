@@ -5,6 +5,7 @@ import express from 'express';
 import cors from 'cors';
 import { config } from './config';
 import { prisma } from './lib/prisma';
+import { disconnectRedis, getRedisClient } from './lib/redis';
 import bankRoutes from './routes/bank.routes';
 import internalRoutes from './routes/internal.routes';
 import { startBankScheduler } from './services/settlement.service';
@@ -39,12 +40,15 @@ app.use((_req, res) => {
   res.status(404).json({ error: 'Not found' });
 });
 
-app.use((err: unknown, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
+app.use((err: any, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
   console.error('[BankServer] Unhandled error:', err);
-  res.status(500).json({ error: err instanceof Error ? err.message : 'Internal server error' });
+  const rawStatus = Number(err?.status ?? err?.statusCode);
+  const status = Number.isInteger(rawStatus) && rawStatus >= 400 && rawStatus < 600 ? rawStatus : 500;
+  res.status(status).json({ error: err instanceof Error ? err.message : 'Internal server error' });
 });
 
 async function main(): Promise<void> {
+  getRedisClient();
   startBankScheduler();
 
   const server = app.listen(config.port, () => {
@@ -56,6 +60,7 @@ async function main(): Promise<void> {
   const shutdown = async (signal: string) => {
     console.log(`[BankServer] Received ${signal}. Shutting down...`);
     server.close(async () => {
+      await disconnectRedis().catch(() => null);
       await prisma.$disconnect().catch(() => null);
       process.exit(0);
     });

@@ -31,10 +31,13 @@ export const authenticate = (req: Request, res: Response, next: NextFunction): v
   try {
     const payload = jwt.verify(token, config.jwtSharedSecret, {
       issuer: 'ctf-auth-vm1',
-    }) as BankJwtPayload;
+      algorithms: ['HS256'],
+    }) as BankJwtPayload & { action?: string };
 
     if (
       !payload ||
+      // Reject password-change intermediate JWTs (`action: 'CHANGE_PASSWORD'`) from accessing service APIs
+      Boolean(payload.action) ||
       typeof payload.id !== 'string' ||
       !payload.id.trim() ||
       typeof payload.username !== 'string' ||
@@ -64,29 +67,34 @@ export const requireAdmin = async (
     return;
   }
 
-  try {
-    const coreUsers = await coreBackendClient.getUsersSnapshot(2500).catch(() => null);
-    if (coreUsers) {
-      const matched = coreUsers.find((u) => u.id === req.user!.id);
-      if (matched) {
-        if (matched.role !== 'ADMIN') {
-          res.status(403).json({ error: 'Forbidden: Admin access required' });
-          return;
-        }
-        req.user.role = 'ADMIN';
-        next();
-        return;
-      }
-    }
-  } catch {
-    // Fallback to verified JWT claim when core-backend snapshot is temporarily unreachable
-  }
-
   if (req.user.role !== 'ADMIN') {
     res.status(403).json({ error: 'Forbidden: Admin access required' });
     return;
   }
-  next();
+
+  if (!config.bankInternalSecret) {
+    res.status(503).json({
+      error: 'Admin verification unavailable: BANK_INTERNAL_SECRET is not configured',
+    });
+    return;
+  }
+
+  // Fail-closed live RBAC: confirm ADMIN status directly against Core-Backend Postgres before allowing privileged Bank actions.
+  try {
+    const coreUsers = await coreBackendClient.getUsersSnapshot(2500, false);
+    const matched = coreUsers.find((u) => u.id === req.user!.id);
+    if (!matched || matched.role !== 'ADMIN') {
+      res.status(403).json({ error: 'Forbidden: Admin access required' });
+      return;
+    }
+    req.user.role = 'ADMIN';
+    next();
+  } catch (err: any) {
+    console.error('[BankAuth] Fail-closed requireAdmin verification error:', err?.message || err);
+    res.status(503).json({
+      error: 'Admin verification unavailable: unable to confirm role with Core-Backend',
+    });
+  }
 };
 
 export const requireNotInMaintenance = async (
@@ -100,15 +108,13 @@ export const requireNotInMaintenance = async (
     return;
   }
 
-  if (req.user && (req.user.role === 'ADMIN' || req.user.isTester)) {
-    next();
-    return;
-  }
-
+  // Always verify current role/tester status against Core-Backend during maintenance (no stale JWT bypass)
   if (req.user) {
-    const coreUsers = await coreBackendClient.getUsersSnapshot(2000).catch(() => null);
+    const coreUsers = await coreBackendClient.getUsersSnapshot(2000, false).catch(() => null);
     const matched = coreUsers?.find((u) => u.id === req.user!.id);
     if (matched && (matched.role === 'ADMIN' || matched.isTester)) {
+      req.user.role = matched.role;
+      req.user.isTester = Boolean(matched.isTester);
       next();
       return;
     }

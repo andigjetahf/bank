@@ -6,6 +6,7 @@ import { getLocalDateString, getPreviousLocalDateString } from '../lib/timezone'
 import { ensureTodayMetalRates, rateRecordToMap } from './market-rate.service';
 import { coreBackendClient } from './core-backend-client';
 import { processDueScheduledDisbursements } from './credit-disbursement.service';
+import { acquireDistributedLock } from '../lib/redis';
 
 let settlementRunning = false;
 
@@ -25,21 +26,26 @@ export async function runDailySettlement(options: {
     throw new Error('Konvertimi ditor është duke u ekzekutuar tashmë.');
   }
 
-  const existingLog = await prisma.dailySettlementLog.findUnique({
-    where: { settlementDate },
-  });
-  if (existingLog && existingLog.status === 'COMPLETED' && !options.triggeredBy) {
-    return {
-      settlementDate,
-      usersProcessed: existingLog.usersProcessed,
-      totalPointsConverted: existingLog.totalPointsConverted,
-      totalCopperIssued: existingLog.totalCopperIssued,
-      alreadySettled: true,
-    };
+  const settlementLock = await acquireDistributedLock('settlement:daily', 120_000);
+  if (!settlementLock.acquired) {
+    throw new Error('Konvertimi ditor është duke u ekzekutuar në një tjetër proces.');
   }
 
   settlementRunning = true;
   try {
+    const existingLog = await prisma.dailySettlementLog.findUnique({
+      where: { settlementDate },
+    });
+    if (existingLog && existingLog.status === 'COMPLETED' && !options.triggeredBy) {
+      return {
+        settlementDate,
+        usersProcessed: existingLog.usersProcessed,
+        totalPointsConverted: existingLog.totalPointsConverted,
+        totalCopperIssued: existingLog.totalCopperIssued,
+        alreadySettled: true,
+      };
+    }
+
     const rate = await ensureTodayMetalRates(false);
     const rateSnapshot = rateRecordToMap(rate);
 
@@ -48,13 +54,55 @@ export async function runDailySettlement(options: {
       config.copperPerPoint
     );
 
-    const settledList = Array.isArray(coreResult.settled) ? coreResult.settled : [];
-    let totalCopperIssued = 0;
+    const settledList = Array.isArray(coreResult.allForDate)
+      ? coreResult.allForDate
+      : Array.isArray(coreResult.settled)
+      ? coreResult.settled
+      : [];
+
+    await prisma.dailySettlementLog.upsert({
+      where: { settlementDate },
+      create: {
+        settlementDate,
+        usersProcessed: existingLog?.usersProcessed ?? 0,
+        totalPointsConverted: existingLog?.totalPointsConverted ?? 0,
+        totalCopperIssued: existingLog?.totalCopperIssued ?? 0,
+        status: 'IN_PROGRESS',
+        details: {
+          triggeredBy: options.triggeredBy || 'SYSTEM_24H_CRON',
+          expectedUsers: settledList.length,
+        } as Prisma.InputJsonValue,
+      },
+      update: {
+        status: 'IN_PROGRESS',
+        details: {
+          triggeredBy: options.triggeredBy || 'SYSTEM_24H_CRON',
+          expectedUsers: settledList.length,
+        } as Prisma.InputJsonValue,
+      },
+    });
+
+    let newlyCreditedUsers = 0;
+    let newlyConvertedPoints = 0;
+    let newlyCopperIssued = 0;
 
     for (const item of settledList) {
       if (item.pointsConverted <= 0 || item.copperAwarded <= 0) continue;
 
-      await prisma.$transaction(async (tx) => {
+      // Idempotency guard per user & settlementDate complements the distributed lock against partial retries
+      const creditedNow = await prisma.$transaction(async (tx) => {
+        const alreadyCredited = await tx.bankTransaction.findFirst({
+          where: {
+            userId: item.userId,
+            type: TransactionType.DAILY_POINTS_CONVERSION,
+            note: { contains: `(${settlementDate})` },
+          },
+          select: { id: true },
+        });
+        if (alreadyCredited) {
+          return false;
+        }
+
         await tx.bankAccount.upsert({
           where: { userId: item.userId },
           create: {
@@ -92,20 +140,42 @@ export async function runDailySettlement(options: {
             createdById: options.triggeredBy || 'SYSTEM_24H_CRON',
           },
         });
+
+        return true;
       });
 
-      totalCopperIssued += item.copperAwarded;
+      if (creditedNow) {
+        newlyCreditedUsers += 1;
+        newlyConvertedPoints += item.pointsConverted;
+        newlyCopperIssued += item.copperAwarded;
+      }
     }
 
-    totalCopperIssued = Math.round(totalCopperIssued * 100) / 100;
+    newlyCopperIssued = Math.round(newlyCopperIssued * 100) / 100;
+
+    const dateTransactions = await prisma.bankTransaction.findMany({
+      where: {
+        type: TransactionType.DAILY_POINTS_CONVERSION,
+        note: { contains: `(${settlementDate})` },
+      },
+      select: {
+        userId: true,
+        pointsConverted: true,
+        toAmount: true,
+      },
+    });
+    const totalUsersForDate = new Set(dateTransactions.map((t) => t.userId)).size;
+    const totalPointsForDate = dateTransactions.reduce((s, t) => s + (t.pointsConverted || 0), 0);
+    const totalCopperForDate =
+      Math.round(dateTransactions.reduce((s, t) => s + (t.toAmount || 0), 0) * 100) / 100;
 
     await prisma.dailySettlementLog.upsert({
       where: { settlementDate },
       create: {
         settlementDate,
-        usersProcessed: settledList.length,
-        totalPointsConverted: coreResult.totalPointsConverted,
-        totalCopperIssued,
+        usersProcessed: totalUsersForDate,
+        totalPointsConverted: totalPointsForDate,
+        totalCopperIssued: totalCopperForDate,
         status: 'COMPLETED',
         details: {
           triggeredBy: options.triggeredBy || 'SYSTEM_24H_CRON',
@@ -113,9 +183,9 @@ export async function runDailySettlement(options: {
         } as Prisma.InputJsonValue,
       },
       update: {
-        usersProcessed: { increment: settledList.length },
-        totalPointsConverted: { increment: coreResult.totalPointsConverted },
-        totalCopperIssued: { increment: totalCopperIssued },
+        usersProcessed: totalUsersForDate,
+        totalPointsConverted: totalPointsForDate,
+        totalCopperIssued: totalCopperForDate,
         status: 'COMPLETED',
         executedAt: new Date(),
         details: {
@@ -126,18 +196,19 @@ export async function runDailySettlement(options: {
     });
 
     console.log(
-      `[BankSettlement] Settled ${settlementDate}: ${settledList.length} user(s), ${coreResult.totalPointsConverted} pts -> ${totalCopperIssued} Bakër`
+      `[BankSettlement] Settled ${settlementDate}: +${newlyCreditedUsers} new user(s) (${newlyConvertedPoints} pts -> ${newlyCopperIssued} Bakër), total for date=${totalUsersForDate}`
     );
 
     return {
       settlementDate,
-      usersProcessed: settledList.length,
-      totalPointsConverted: coreResult.totalPointsConverted,
-      totalCopperIssued,
+      usersProcessed: newlyCreditedUsers,
+      totalPointsConverted: newlyConvertedPoints,
+      totalCopperIssued: newlyCopperIssued,
       alreadySettled: false,
     };
   } finally {
     settlementRunning = false;
+    await settlementLock.release();
   }
 }
 

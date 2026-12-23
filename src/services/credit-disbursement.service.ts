@@ -6,6 +6,7 @@ import {
   TransactionType,
 } from '@prisma/client';
 import { prisma } from '../lib/prisma';
+import { acquireDistributedLock } from '../lib/redis';
 import {
   COIN_META,
   getCoinBalanceField,
@@ -23,7 +24,13 @@ export async function disburseCreditRequest(params: {
 }): Promise<CreditRequest> {
   const { requestId, mode, actorId, adminNote } = params;
 
-  return prisma.$transaction(async (tx) => {
+  const creditLock = await acquireDistributedLock(`credit:${requestId}`, 30_000);
+  if (!creditLock.acquired) {
+    throw new Error('Disbursimi i kësaj kredie është duke u procesuar paralelisht. Provoni përsëri.');
+  }
+
+  try {
+    return await prisma.$transaction(async (tx) => {
     const existing = await tx.creditRequest.findUnique({ where: { id: requestId } });
     if (!existing) {
       throw new Error('Kërkesa për kredi nuk u gjet.');
@@ -34,14 +41,25 @@ export async function disburseCreditRequest(params: {
     if (existing.status === CreditStatus.REJECTED) {
       throw new Error('Kërkesa e refuzuar nuk mund të disbursohet.');
     }
+    if (
+      mode === 'CONDITIONAL' &&
+      (existing.status === CreditStatus.PENDING ||
+        existing.status === CreditStatus.CONDITION_SET ||
+        !existing.userChoice ||
+        existing.userChoice === CreditChoice.DECLINED)
+    ) {
+      throw new Error(
+        'Studenti nuk e ka konfirmuar ende kushtin e ofertës (CONDITION_SET). Prisni zgjedhjen e studentit përpara disbursimit.'
+      );
+    }
 
     const balField = getCoinBalanceField(existing.coin);
     const debtField = getCoinDebtField(existing.coin);
 
     const isInterestMode =
       mode === 'CONDITIONAL' &&
-      (existing.userChoice === CreditChoice.INTEREST ||
-        (existing.offerInterestEnabled && existing.userChoice !== CreditChoice.ACTIVITY)) &&
+      existing.offerInterestEnabled &&
+      existing.userChoice === CreditChoice.INTEREST &&
       (existing.interestRatePercent ?? 0) > 0;
 
     const ratePct = isInterestMode ? Math.max(0, Number(existing.interestRatePercent || 0)) : 0;
@@ -52,28 +70,6 @@ export async function disburseCreditRequest(params: {
         ? roundCoinAmount(existing.coin, existing.amount * (1 + ratePct / 100))
         : 0;
 
-    const acc = await tx.bankAccount.upsert({
-      where: { userId: existing.userId },
-      create: {
-        userId: existing.userId,
-        username: existing.username,
-        displayName: existing.displayName,
-      },
-      update: {},
-    });
-
-    const updateAccountData: Record<string, number> = {
-      [balField]: roundCoinAmount(existing.coin, acc[balField] + existing.amount),
-    };
-    if (totalDueAmount > 0) {
-      updateAccountData[debtField] = roundCoinAmount(existing.coin, acc[debtField] + totalDueAmount);
-    }
-
-    await tx.bankAccount.update({
-      where: { userId: existing.userId },
-      data: updateAccountData,
-    });
-
     const defaultNote =
       mode === 'UNCONDITIONAL'
         ? 'Kredi e pranuar pa kusht (pa normë interesi dhe pa detyrim shlyerjeje).'
@@ -81,8 +77,16 @@ export async function disburseCreditRequest(params: {
         ? `Kredi e miratuar me ${ratePct}% interes (detyrim total: ${totalDueAmount} ${COIN_META[existing.coin].nameSq}).`
         : 'Shuma u kalua pas kushtit/veprimtarisë së zgjedhur (pa detyrim interesi).';
 
-    const updatedReq = await tx.creditRequest.update({
-      where: { id: existing.id },
+    const now = new Date();
+    // Atomic CAS guard (`disbursedAt: null`) inside the SQL transaction prevents double-disbursement even if Redis lock degrades
+    const claimed = await tx.creditRequest.updateMany({
+      where: {
+        id: existing.id,
+        disbursedAt: null,
+        status: {
+          notIn: [CreditStatus.APPROVED, CreditStatus.REPAID, CreditStatus.REJECTED],
+        },
+      },
       data: {
         status: CreditStatus.APPROVED,
         approvalMode:
@@ -90,12 +94,32 @@ export async function disburseCreditRequest(params: {
             ? CreditApprovalMode.UNCONDITIONAL
             : CreditApprovalMode.CONDITIONAL,
         totalDueAmount,
-        disbursedAt: new Date(),
+        disbursedAt: now,
         adminNote: adminNote ? adminNote.slice(0, 1000) : existing.adminNote || defaultNote,
         reviewedById: actorId ?? existing.reviewedById,
-        reviewedAt: existing.reviewedAt ?? new Date(),
+        reviewedAt: existing.reviewedAt ?? now,
       },
     });
+    if (claimed.count !== 1) {
+      throw new Error('Kjo kredi është kaluar tashmë në llogari.');
+    }
+
+    await tx.bankAccount.upsert({
+      where: { userId: existing.userId },
+      create: {
+        userId: existing.userId,
+        username: existing.username,
+        displayName: existing.displayName,
+        [balField]: existing.amount,
+        ...(totalDueAmount > 0 ? { [debtField]: totalDueAmount } : {}),
+      },
+      update: {
+        [balField]: { increment: existing.amount },
+        ...(totalDueAmount > 0 ? { [debtField]: { increment: totalDueAmount } } : {}),
+      },
+    });
+
+    const updatedReq = await tx.creditRequest.findUniqueOrThrow({ where: { id: existing.id } });
 
     const txNote =
       mode === 'UNCONDITIONAL'
@@ -117,12 +141,17 @@ export async function disburseCreditRequest(params: {
       },
     });
 
-    return updatedReq;
-  });
+      return updatedReq;
+    });
+  } finally {
+    await creditLock.release();
+  }
 }
 
 export async function processDueScheduledDisbursements(): Promise<number> {
   if (scheduledDisburseRunning) return 0;
+  const schedulerLock = await acquireDistributedLock('credit:scheduled-disbursements', 14_000);
+  if (!schedulerLock.acquired) return 0;
   scheduledDisburseRunning = true;
   try {
     const dueRequests = await prisma.creditRequest.findMany({
@@ -154,5 +183,6 @@ export async function processDueScheduledDisbursements(): Promise<number> {
     return count;
   } finally {
     scheduledDisburseRunning = false;
+    await schedulerLock.release();
   }
 }

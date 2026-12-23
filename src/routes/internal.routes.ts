@@ -1,5 +1,5 @@
 import { NextFunction, Request, Response, Router } from 'express';
-import { timingSafeEqual } from 'node:crypto';
+import { createHash, timingSafeEqual } from 'node:crypto';
 import { config } from '../config';
 import {
   exportBankBackup,
@@ -9,11 +9,11 @@ import {
 
 const router = Router();
 
+// Hash me SHA-256 para timingSafeEqual që të mos ketë side-channel nga gjatësia e sekretit.
 function matchSecret(provided: string, expected: string): boolean {
-  const a = Buffer.from(provided, 'utf8');
-  const b = Buffer.from(expected, 'utf8');
-  if (a.length !== b.length) return false;
-  return timingSafeEqual(a, b);
+  const hashA = createHash('sha256').update(provided, 'utf8').digest();
+  const hashB = createHash('sha256').update(expected, 'utf8').digest();
+  return timingSafeEqual(hashA, hashB);
 }
 
 router.use((req: Request, res: Response, next: NextFunction) => {

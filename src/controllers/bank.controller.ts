@@ -13,6 +13,7 @@ import {
 } from '../lib/metals';
 import { ensureTodayMetalRates, rateRecordToMap } from '../services/market-rate.service';
 import { coreBackendClient } from '../services/core-backend-client';
+import { acquireDistributedLock } from '../lib/redis';
 
 async function ensureBankAccount(user: {
   id: string;
@@ -157,6 +158,14 @@ export const convertMyCoins = async (req: Request, res: Response): Promise<void>
     return;
   }
 
+  const exchangeLock = await acquireDistributedLock(`account:${req.user.id}`, 15_000);
+  if (!exchangeLock.acquired) {
+    res.status(409).json({
+      error: 'Një transaksion tjetër në llogarinë tuaj është duke u procesuar. Prisni një moment.',
+    });
+    return;
+  }
+
   try {
     const account = await ensureBankAccount(req.user);
     const rate = await ensureTodayMetalRates(false);
@@ -180,22 +189,26 @@ export const convertMyCoins = async (req: Request, res: Response): Promise<void>
     const toField = getCoinBalanceField(toCoin);
 
     const updated = await prisma.$transaction(async (tx) => {
-      const current = await tx.bankAccount.findUnique({ where: { userId: account.userId } });
-      if (!current || current[fromField] + 1e-9 < fromAmount) {
+      const debited = await tx.bankAccount.updateMany({
+        where: {
+          userId: account.userId,
+          [fromField]: { gte: fromAmount },
+        },
+        data: {
+          [fromField]: { decrement: fromAmount },
+          [toField]: { increment: toAmount },
+        },
+      });
+
+      if (debited.count !== 1) {
+        const current = await tx.bankAccount.findUnique({ where: { userId: account.userId } });
         throw new Error(
           `Balancë e pamjaftueshme në ${COIN_META[fromCoin].nameSq}. Keni ${current ? current[fromField] : 0}.`
         );
       }
 
-      const nextFrom = Math.max(0, roundCoinAmount(fromCoin, current[fromField] - fromAmount));
-      const nextTo = roundCoinAmount(toCoin, current[toField] + toAmount);
-
-      const saved = await tx.bankAccount.update({
+      const saved = await tx.bankAccount.findUniqueOrThrow({
         where: { userId: account.userId },
-        data: {
-          [fromField]: nextFrom,
-          [toField]: nextTo,
-        },
       });
 
       const txRecord = await tx.bankTransaction.create({
@@ -227,6 +240,8 @@ export const convertMyCoins = async (req: Request, res: Response): Promise<void>
     const msg = err?.message || 'Dështoi konvertimi i monedhave.';
     const status = msg.includes('pamjaftueshme') ? 400 : 500;
     res.status(status).json({ error: msg });
+  } finally {
+    await exchangeLock.release();
   }
 };
 
@@ -250,6 +265,14 @@ export const createCreditRequest = async (req: Request, res: Response): Promise<
   }
   if (reason.length < 3) {
     res.status(400).json({ error: 'Ju lutem shkruani arsyen e kërkesës për kredi (min. 3 karaktere).' });
+    return;
+  }
+
+  const exchangeLock = await acquireDistributedLock(`account:${req.user.id}`, 15_000);
+  if (!exchangeLock.acquired) {
+    res.status(409).json({
+      error: 'Një transaksion tjetër në llogarinë tuaj është duke u procesuar. Prisni një moment.',
+    });
     return;
   }
 
@@ -277,6 +300,8 @@ export const createCreditRequest = async (req: Request, res: Response): Promise<
   } catch (err: any) {
     console.error('[BankController] createCreditRequest error:', err);
     res.status(500).json({ error: 'Failed to create credit request' });
+  } finally {
+    await exchangeLock.release();
   }
 };
 
@@ -430,63 +455,100 @@ export const repayCredit = async (req: Request, res: Response): Promise<void> =>
   }
 
   const { id } = req.params;
-  const rawPayAmount = req.body?.amount !== undefined ? Number(req.body.amount) : undefined;
+  const hasAmountParam =
+    req.body?.amount !== undefined &&
+    req.body?.amount !== null &&
+    String(req.body.amount).trim() !== '';
+  const rawPayAmount = hasAmountParam ? Number(req.body.amount) : undefined;
+
+  if (hasAmountParam && (!Number.isFinite(rawPayAmount) || (rawPayAmount as number) <= 0)) {
+    res.status(400).json({ error: 'Shuma e shlyerjes duhet të jetë numër më i madh se 0.' });
+    return;
+  }
+
+  const repayLock = await acquireDistributedLock(`credit:${id}`, 15_000);
+  if (!repayLock.acquired) {
+    res.status(409).json({
+      error: 'Shlyerja e kësaj kredie është duke u procesuar paralelisht. Prisni një moment.',
+    });
+    return;
+  }
 
   try {
-    const existing = await prisma.creditRequest.findUnique({ where: { id } });
-    if (!existing || existing.userId !== req.user.id) {
-      res.status(404).json({ error: 'Kredia nuk u gjet.' });
-      return;
-    }
+    const txOutcome = await prisma.$transaction(async (tx) => {
+      const existing = await tx.creditRequest.findUnique({ where: { id } });
+      if (!existing || existing.userId !== req.user!.id) {
+        return { ok: false as const, errorStatus: 404 as const, error: 'Kredia nuk u gjet.' };
+      }
 
-    if (existing.status !== CreditStatus.APPROVED) {
-      res.status(400).json({ error: 'Vetëm kreditë e pranuara mund të shlyhen.' });
-      return;
-    }
+      if (existing.status !== CreditStatus.APPROVED) {
+        return {
+          ok: false as const,
+          errorStatus: 400 as const,
+          error: 'Vetëm kreditë e pranuara mund të shlyhen.',
+        };
+      }
 
-    const totalDue = existing.totalDueAmount ?? 0;
-    if (totalDue <= 0) {
-      res.status(400).json({ error: 'Kjo kredi nuk ka detyrim shlyerjeje (pa interes/pa kusht).' });
-      return;
-    }
+      const totalDue = existing.totalDueAmount ?? 0;
+      if (totalDue <= 0) {
+        return {
+          ok: false as const,
+          errorStatus: 400 as const,
+          error: 'Kjo kredi nuk ka detyrim shlyerjeje (pa interes/pa kusht).',
+        };
+      }
 
-    const remaining = roundCoinAmount(existing.coin, Math.max(0, totalDue - existing.repaidAmount));
-    if (remaining <= 0) {
-      res.status(400).json({ error: 'Kjo kredi është shlyer plotësisht.' });
-      return;
-    }
+      const remaining = roundCoinAmount(existing.coin, Math.max(0, totalDue - existing.repaidAmount));
+      if (remaining <= 0) {
+        return {
+          ok: false as const,
+          errorStatus: 400 as const,
+          error: 'Kjo kredi është shlyer plotësisht.',
+        };
+      }
 
-    const payAmount =
-      rawPayAmount !== undefined && Number.isFinite(rawPayAmount) && rawPayAmount > 0
-        ? Math.min(remaining, roundCoinAmount(existing.coin, rawPayAmount))
-        : remaining;
+      const payAmount =
+        rawPayAmount !== undefined
+          ? Math.min(remaining, roundCoinAmount(existing.coin, rawPayAmount))
+          : remaining;
 
-    const balField = getCoinBalanceField(existing.coin);
-    const debtField = getCoinDebtField(existing.coin);
+      if (payAmount <= 0) {
+        return {
+          ok: false as const,
+          errorStatus: 400 as const,
+          error: 'Shuma e shlyerjes është shumë e vogël.',
+        };
+      }
 
-    const result = await prisma.$transaction(async (tx) => {
-      const account = await tx.bankAccount.findUnique({ where: { userId: req.user!.id } });
-      if (!account || account[balField] + 1e-9 < payAmount) {
+      const balField = getCoinBalanceField(existing.coin);
+      const debtField = getCoinDebtField(existing.coin);
+
+      const debited = await tx.bankAccount.updateMany({
+        where: {
+          userId: req.user!.id,
+          [balField]: { gte: payAmount },
+        },
+        data: {
+          [balField]: { decrement: payAmount },
+          [debtField]: { decrement: payAmount },
+        },
+      });
+
+      if (debited.count !== 1) {
         throw new Error(
           `Nuk keni mjaftueshëm ${COIN_META[existing.coin].nameSq} për shlyerje (duhen ${payAmount}).`
         );
       }
 
-      const nextBal = Math.max(0, roundCoinAmount(existing.coin, account[balField] - payAmount));
-      const nextDebt = Math.max(0, roundCoinAmount(existing.coin, account[debtField] - payAmount));
       const nextRepaid = roundCoinAmount(existing.coin, existing.repaidAmount + payAmount);
       const isFullyRepaid = nextRepaid + 1e-9 >= totalDue;
 
-      await tx.bankAccount.update({
-        where: { userId: account.userId },
-        data: {
-          [balField]: nextBal,
-          [debtField]: nextDebt,
+      const updatedClaim = await tx.creditRequest.updateMany({
+        where: {
+          id: existing.id,
+          status: CreditStatus.APPROVED,
+          repaidAmount: existing.repaidAmount,
         },
-      });
-
-      const updatedReq = await tx.creditRequest.update({
-        where: { id: existing.id },
         data: {
           repaidAmount: isFullyRepaid ? totalDue : nextRepaid,
           status: isFullyRepaid ? CreditStatus.REPAID : CreditStatus.APPROVED,
@@ -494,9 +556,15 @@ export const repayCredit = async (req: Request, res: Response): Promise<void> =>
         },
       });
 
+      if (updatedClaim.count !== 1) {
+        throw new Error('Kredia u përditësua paralelisht. Provoni përsëri.');
+      }
+
+      const updatedReq = await tx.creditRequest.findUniqueOrThrow({ where: { id: existing.id } });
+
       await tx.bankTransaction.create({
         data: {
-          userId: account.userId,
+          userId: req.user!.id,
           type: TransactionType.CREDIT_REPAYMENT,
           fromCoin: existing.coin,
           toCoin: 'DEBT',
@@ -506,19 +574,27 @@ export const repayCredit = async (req: Request, res: Response): Promise<void> =>
         },
       });
 
-      return updatedReq;
+      return { ok: true as const, request: updatedReq, payAmount, coin: existing.coin };
     });
+
+    if (!txOutcome.ok) {
+      res.status(txOutcome.errorStatus).json({ error: txOutcome.error });
+      return;
+    }
 
     res.status(200).json({
       success: true,
       message:
-        result.status === CreditStatus.REPAID
+        txOutcome.request.status === CreditStatus.REPAID
           ? 'Kredia u shlye plotësisht!'
-          : `U shlyen ${payAmount} ${COIN_META[existing.coin].nameSq} nga kredia.`,
-      request: result,
+          : `U shlyen ${txOutcome.payAmount} ${COIN_META[txOutcome.coin].nameSq} nga kredia.`,
+      request: txOutcome.request,
     });
   } catch (err: any) {
     const msg = err?.message || 'Dështoi shlyerja e kredisë.';
-    res.status(msg.includes('mjaftueshëm') ? 400 : 500).json({ error: msg });
+    const status = msg.includes('mjaftueshëm') ? 400 : msg.includes('paralelisht') ? 409 : 500;
+    res.status(status).json({ error: msg });
+  } finally {
+    await repayLock.release();
   }
 };

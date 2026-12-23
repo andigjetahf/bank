@@ -48,6 +48,13 @@ export function roundCoinAmount(coin: CoinType, amount: number): number {
   return Math.round(amount * factor) / factor;
 }
 
+export function floorCoinAmount(coin: CoinType, amount: number): number {
+  const decimals = COIN_META[coin].decimals;
+  const factor = Math.pow(10, decimals);
+  // Small epsilon avoids float representation loss (e.g. 2.4999999999999996 -> 2.50) while preventing upward rounding
+  return Math.floor(amount * factor + 1e-12) / factor;
+}
+
 export function getCoinBalanceField(
   coin: CoinType
 ): 'copper' | 'silver' | 'gold' | 'platinum' {
@@ -104,7 +111,7 @@ export function computeExchangeAmount(
   const unitRate = fromUsd / toUsd;
   const rawToAmount = fromAmount * unitRate;
   return {
-    toAmount: roundCoinAmount(toCoin, rawToAmount),
+    toAmount: floorCoinAmount(toCoin, rawToAmount),
     unitRate,
   };
 }

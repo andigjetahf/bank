@@ -13,6 +13,7 @@ import { ensureTodayMetalRates, rateRecordToMap } from '../services/market-rate.
 import { runDailySettlement } from '../services/settlement.service';
 import { coreBackendClient } from '../services/core-backend-client';
 import { disburseCreditRequest } from '../services/credit-disbursement.service';
+import { acquireDistributedLock } from '../lib/redis';
 
 export const getAdminBankOverview = async (_req: Request, res: Response): Promise<void> => {
   try {
@@ -238,7 +239,7 @@ export const adjustUserCoinBalance = async (req: Request, res: Response): Promis
   const coin = normalizeCoinType(req.body?.coin);
   const mode = req.body?.mode === 'DEDUCT' || req.body?.mode === 'SET' ? req.body.mode : 'ADD';
   const rawAmount = Number(req.body?.amount);
-  const reason = String(req.body?.reason || '').trim();
+  const reason = String(req.body?.reason || '').trim().slice(0, 500);
   const username = String(req.body?.username || userId).trim();
   const displayName = String(req.body?.displayName || username).trim();
 
@@ -251,16 +252,28 @@ export const adjustUserCoinBalance = async (req: Request, res: Response): Promis
     return;
   }
 
+  const accountLock = await acquireDistributedLock(`account:${userId}`, 15_000);
+  if (!accountLock.acquired) {
+    res.status(409).json({
+      error: 'Bilanci i këtij përdoruesi është duke u përditësuar paralelisht. Provoni përsëri.',
+    });
+    return;
+  }
+
   try {
     const amount = roundCoinAmount(coin, rawAmount);
     const field = getCoinBalanceField(coin);
 
     const updated = await prisma.$transaction(async (tx) => {
-      const existing = await tx.bankAccount.upsert({
+      await tx.bankAccount.upsert({
         where: { userId },
         create: { userId, username, displayName },
         update: {},
       });
+
+      // Row-level lock prevents concurrent lost updates on balance adjustments
+      await tx.$queryRaw`SELECT "userId" FROM bank_accounts WHERE "userId" = ${userId} FOR UPDATE`;
+      const existing = await tx.bankAccount.findUniqueOrThrow({ where: { userId } });
 
       const currentVal = existing[field];
       const nextVal =
@@ -303,6 +316,8 @@ export const adjustUserCoinBalance = async (req: Request, res: Response): Promis
   } catch (err: any) {
     console.error('[BankAdminController] adjustUserCoinBalance error:', err);
     res.status(500).json({ error: 'Failed to adjust coin balance' });
+  } finally {
+    await accountLock.release();
   }
 };
 
@@ -347,9 +362,16 @@ export const approveCreditRequest = async (req: Request, res: Response): Promise
       return;
     }
 
+    if (existing.status === CreditStatus.CONDITION_SET) {
+      res.status(400).json({
+        error:
+          'Studenti nuk e ka konfirmuar ende ofertën me kusht (CONDITION_SET). Prisni zgjedhjen e studentit përpara miratimit.',
+      });
+      return;
+    }
+
     if (
       existing.status !== CreditStatus.PENDING &&
-      existing.status !== CreditStatus.CONDITION_SET &&
       existing.status !== CreditStatus.CONDITION_ACCEPTED &&
       existing.status !== CreditStatus.AWAITING_PROOF &&
       existing.status !== CreditStatus.DISBURSEMENT_SCHEDULED
@@ -552,6 +574,17 @@ export const decideCreditDisbursement = async (req: Request, res: Response): Pro
       existing.status === CreditStatus.REJECTED
     ) {
       res.status(400).json({ error: `Kjo kërkesë është mbyllur (${existing.status}).` });
+      return;
+    }
+
+    if (
+      existing.status === CreditStatus.PENDING ||
+      existing.status === CreditStatus.CONDITION_SET
+    ) {
+      res.status(400).json({
+        error:
+          'Studenti nuk e ka konfirmuar ende ofertën me kusht (CONDITION_SET). Prisni përgjigjen e studentit përpara kalimit të shumës.',
+      });
       return;
     }
 
